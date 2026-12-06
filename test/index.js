@@ -1,25 +1,31 @@
 /* global server */
-const assert = require('node:assert')
-const { once } = require('node:events')
-const net = require('node:net')
-const os = require('node:os')
-const path = require('node:path')
-const { describe, it, beforeEach, afterEach } = require('node:test')
+import assert from 'node:assert/strict'
+import { EventEmitter, once } from 'node:events'
+import net from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import { describe, it, beforeEach, afterEach } from 'node:test'
 
-// npm modules
-const { makeConnection, makePlugin } = require('haraka-test-fixtures')
-const sinon = require('sinon')
+import { makeConnection, makePlugin } from '@haraka/test-fixtures'
+import sinon from 'sinon'
 
-const { P0FClient } = require('../index.js')
+import { P0FClient } from '../index.js'
+
+function fakeSocket() {
+  const sock = new EventEmitter()
+  sock.setTimeout = sinon.stub()
+  sock.write = sinon.stub().returns(true)
+  sock.destroy = sinon.stub()
+  return sock
+}
 
 function stubNetConnection() {
-  const EventEmitter = require('node:events').EventEmitter
-  const fakeSock = new EventEmitter()
-  fakeSock.setTimeout = sinon.stub()
-  fakeSock.write = sinon.stub().returns(true)
-  fakeSock.destroy = sinon.stub()
-  sinon.stub(net, 'createConnection').returns(fakeSock)
-  return fakeSock
+  const socks = []
+  sinon.stub(net, 'createConnection').callsFake(() => {
+    socks.push(fakeSocket())
+    return socks.at(-1)
+  })
+  return socks
 }
 
 // a valid 232-byte p0f v3 "OK" (0x10) response
@@ -31,6 +37,18 @@ function okResponse(osName = 'Linux', flavor = '3.x') {
   b.write(osName, 40)
   b.write(flavor, 72)
   return b
+}
+
+function statusResponse(status, magic = 0x50304602) {
+  const b = Buffer.alloc(232)
+  b.writeUInt32LE(magic, 0)
+  b.writeUInt32LE(status, 4)
+  return b
+}
+
+// a receive_queue entry whose outcome is a promise
+function pending(client, ip = '1.2.3.4') {
+  return new Promise((resolve, reject) => client.receive_queue.push({ ip, resolve, reject }))
 }
 
 let plugin, connection, next
@@ -50,7 +68,7 @@ describe('p0f', () => {
 
   it('registers', () => {
     const load_p0f_ini_spy = sinon.spy(plugin, 'load_p0f_ini')
-    assert.strictEqual('function', typeof plugin.register)
+    assert.equal('function', typeof plugin.register)
 
     plugin.register()
 
@@ -58,46 +76,17 @@ describe('p0f', () => {
   })
 
   it('registers hooks', () => {
-    assert.deepStrictEqual(plugin.hooks.init_master, ['start_p0f_client'])
-    assert.deepStrictEqual(plugin.hooks.init_child, ['start_p0f_client'])
-    assert.deepStrictEqual(plugin.hooks.lookup_rdns, ['query_p0f'])
-    assert.deepStrictEqual(plugin.hooks.data_post, ['add_p0f_header'])
-  })
-})
-
-describe('load_p0f_ini', () => {
-  it('loads p0f.ini from config/p0f.ini', () => {
-    plugin.load_p0f_ini()
-    assert.ok(plugin.cfg)
-    assert.ok(plugin.cfg.main)
-  })
-})
-
-describe('start_p0f_client', () => {
-  let next, server
-
-  beforeEach(() => {
-    next = sinon.spy()
-
-    server = {
-      logerror: sinon.stub(),
-      notes: {},
-    }
-  })
-
-  it('will return if missing socket_path', () => {
-    plugin.start_p0f_client(next, server)
-
-    sinon.assert.calledOnce(next)
+    assert.deepEqual(plugin.hooks.init_master, ['start_p0f_client'])
+    assert.deepEqual(plugin.hooks.init_child, ['start_p0f_client'])
+    assert.deepEqual(plugin.hooks.lookup_rdns, ['query_p0f'])
+    assert.deepEqual(plugin.hooks.data_post, ['add_p0f_header'])
   })
 })
 
 describe('query_p0f', () => {
-  beforeEach(() => {
-    connection.remote.is_private = false
-    connection.remote.ip = '1.2.3.4'
-    connection.server.notes = {}
-  })
+  const client = (query) => {
+    connection.server.notes = { p0f_client: { query } }
+  }
 
   it('ignores private IPs', async () => {
     connection.remote = { is_private: true }
@@ -114,49 +103,48 @@ describe('query_p0f', () => {
   })
 
   it('stores error result when p0f query fails', async () => {
-    connection.server.notes = {
-      p0f_client: { query: sinon.stub().callsFake((_ip, cb) => cb(new Error('connection refused'))) },
-    }
+    client(sinon.stub().rejects(new Error('connection refused')))
 
     await plugin.query_p0f(next, connection)
 
-    const result = connection.results.get('p0f')
-    assert.ok(result.err)
+    assert.deepEqual(connection.results.get('p0f').err, ['connection refused'])
     sinon.assert.calledOnceWithExactly(next)
   })
 
   it('stores error result when p0f returns no match', async () => {
-    connection.server.notes = {
-      p0f_client: { query: sinon.stub().callsFake((_ip, cb) => cb(null, null)) },
-    }
+    client(sinon.stub().resolves(null))
 
     await plugin.query_p0f(next, connection)
 
-    const result = connection.results.get('p0f')
-    assert.ok(result.err)
+    assert.deepEqual(connection.results.get('p0f').err, ['no p0f results'])
+    sinon.assert.calledOnceWithExactly(next)
+  })
+
+  it('records an error instead of throwing after the await', async () => {
+    client(sinon.stub().resolves({ os_name: 'Linux' }))
+    sinon.stub(connection, 'loginfo').throws(new Error('boom'))
+
+    await plugin.query_p0f(next, connection)
+
+    assert.deepEqual(connection.results.get('p0f').err, ['boom'])
     sinon.assert.calledOnceWithExactly(next)
   })
 
   it('stores p0f result on success', async () => {
-    connection.server.notes = {
-      p0f_client: {
-        query: sinon.stub().callsFake((_ip, cb) =>
-          cb(null, {
-            os_name: 'Linux',
-            os_flavor: '3.x',
-            link_type: 'Ethernet',
-            distance: 2,
-            total_conn: 10,
-            last_nat: 0,
-          }),
-        ),
-      },
-    }
+    client(
+      sinon.stub().resolves({
+        os_name: 'Linux',
+        os_flavor: '3.x',
+        link_type: 'Ethernet',
+        distance: 2,
+        total_conn: 10,
+        last_nat: 0,
+      }),
+    )
 
     await plugin.query_p0f(next, connection)
 
-    const result = connection.results.get('p0f')
-    assert.strictEqual(result.os_name, 'Linux')
+    assert.equal(connection.results.get('p0f').os_name, 'Linux')
     sinon.assert.calledOnceWithExactly(next)
   })
 })
@@ -171,277 +159,275 @@ describe('add_p0f_header', () => {
     remove_header_spy = sinon.spy(connection.transaction, 'remove_header')
   })
 
-  it('ignores private IPs', async () => {
+  it('strips a client-sent header from a private IP', () => {
+    plugin.cfg.main.add_header = 'X-p0f-Result'
+    connection.remote.is_private = true
+    connection.transaction.add_header('X-p0f-Result', 'os="forged"')
+
+    plugin.add_p0f_header(next, connection)
+
+    assert.equal(connection.transaction.header.get('X-p0f-Result'), '')
+    sinon.assert.calledOnceWithExactly(next)
+  })
+
+  it('ignores private IPs', () => {
     connection.remote.is_private = true
 
-    await plugin.add_p0f_header(next, connection)
+    plugin.add_p0f_header(next, connection)
 
     sinon.assert.calledOnceWithExactly(next)
     sinon.assert.notCalled(logdebug_spy)
     sinon.assert.notCalled(remove_header_spy)
   })
 
-  it('skips adding a header', async () => {
-    await plugin.add_p0f_header(next, connection)
+  it('skips when the transaction is gone', () => {
+    plugin.cfg.main.add_header = 'X-p0f-Result'
+    connection.transaction = null
+
+    plugin.add_p0f_header(next, connection)
+
+    sinon.assert.calledOnceWithExactly(next)
+  })
+
+  it('skips adding a header', () => {
+    plugin.add_p0f_header(next, connection)
 
     sinon.assert.calledOnceWithExactly(logdebug_spy, plugin, 'header disabled in ini')
     sinon.assert.calledOnceWithExactly(next)
   })
 
-  it('adds a header when data exists', async () => {
+  it('adds a header when data exists', () => {
     plugin.cfg.main.add_header = 'X-p0f-Result'
 
-    await plugin.add_p0f_header(next, connection)
+    plugin.add_p0f_header(next, connection)
 
     sinon.assert.calledOnceWithExactly(remove_header_spy, 'X-p0f-Result')
     sinon.assert.calledOnceWithExactly(next)
     assert.equal(connection.transaction.header.get('X-p0f-Result'), `os="BeOS forever"`)
   })
 
-  it('records error when result exists but has no os_name', async () => {
+  it('omits an empty flavor and an unknown distance', () => {
+    plugin.cfg.main.add_header = 'X-p0f-Result'
+    const conn = makeConnection({ withTxn: true })
+    conn.results.add({ name: 'p0f' }, { os_name: 'Windows', os_flavor: '', distance: -1 })
+
+    plugin.add_p0f_header(next, conn)
+
+    assert.equal(conn.transaction.header.get('X-p0f-Result'), 'os="Windows"')
+  })
+
+  it('reports shared_ip=N when p0f never saw NAT', () => {
+    plugin.cfg.main.add_header = 'X-p0f-Result'
+    const conn = makeConnection({ withTxn: true })
+    conn.results.add({ name: 'p0f' }, { os_name: 'Linux', os_flavor: '3.x', last_nat: 0 })
+
+    plugin.add_p0f_header(next, conn)
+
+    assert.equal(conn.transaction.header.get('X-p0f-Result'), 'os="Linux 3.x" shared_ip=N')
+  })
+
+  it('records error when result exists but has no os_name', () => {
     plugin.cfg.main.add_header = 'X-p0f-Result'
 
-    // Use a fresh connection so the beforeEach os_name doesn't bleed in
+    // a fresh connection, so the beforeEach os_name doesn't bleed in
     const conn = makeConnection({ withTxn: true })
     conn.results.add({ name: 'p0f' }, { link_type: 'Ethernet' })
 
-    await plugin.add_p0f_header(next, conn)
+    plugin.add_p0f_header(next, conn)
 
     sinon.assert.calledOnceWithExactly(next)
-    //assert.equal(this.connection.transaction.header.headers['x-p0f-result'], undefined)
     assert.ok(conn.results.has(plugin, 'err', 'no p0f note'))
     assert.equal(conn.transaction.header.get('X-p0f-Result').length, 0)
   })
 })
 
 describe('P0FClient.decode_response', () => {
-  function makeOkBuffer({ os_name = '', os_flavor = '' } = {}) {
-    const buf = Buffer.alloc(232, 0)
-    buf.writeUInt32LE(0x50304602, 0) // response magic
-    buf.writeUInt32LE(0x10, 4) // status OK
-    buf.write(os_name, 40, 32, 'ascii')
-    buf.write(os_flavor, 72, 32, 'ascii')
-    return buf
-  }
-
-  let client
+  let client, sock
 
   beforeEach(() => {
-    stubNetConnection()
+    const socks = stubNetConnection()
     client = new P0FClient('/tmp/fake.sock')
+    ;[sock] = socks
   })
+
+  afterEach(() => client.shutdown())
 
   it('throws when receive_queue is empty', () => {
-    const buf = makeOkBuffer()
-    assert.throws(() => client.decode_response(buf), /unexpected data received/)
+    assert.throws(() => client.decode_response(okResponse()), /unexpected data received/)
   })
 
-  it('returns error on bad magic', (t, done) => {
-    client.receive_queue.push({
-      ip: '1.2.3.4',
-      cb: (err) => {
-        assert.ok(err)
-        assert.ok(/bad response magic/.test(err.message))
-        done()
-      },
-    })
-
-    const buf = Buffer.alloc(232, 0)
-    buf.writeUInt32LE(0xdeadbeef, 0)
-    buf.writeUInt32LE(0x10, 4)
-    client.decode_response(buf)
+  it('rejects on bad magic', async () => {
+    const answer = pending(client)
+    client.decode_response(statusResponse(0x10, 0xdeadbeef))
+    await assert.rejects(answer, /bad response magic/)
   })
 
-  it('returns error on bad query status (0x00)', (t, done) => {
-    client.receive_queue.push({
-      ip: '1.2.3.4',
-      cb: (err) => {
-        assert.ok(err)
-        assert.ok(/bad query/.test(err.message))
-        done()
-      },
-    })
-
-    const buf = Buffer.alloc(232, 0)
-    buf.writeUInt32LE(0x50304602, 0)
-    buf.writeUInt32LE(0x00, 4)
-    client.decode_response(buf)
+  it('reconnects after a bad magic, failing the queries behind it', async () => {
+    sock.emit('connect')
+    const answers = [client.query('1.1.1.1'), client.query('2.2.2.2')]
+    sock.emit('data', Buffer.concat([statusResponse(0x10, 0xdeadbeef), okResponse()]))
+    await assert.rejects(answers[0], /bad response magic/)
+    await assert.rejects(answers[1], /bad response magic/)
+    assert.ok(sock.destroy.called)
+    assert.ok(client.restart_interval)
+    assert.equal(client.recv_buffer.length, 0)
   })
 
-  it('returns null on no-match status (0x20)', (t, done) => {
-    client.receive_queue.push({
-      ip: '1.2.3.4',
-      cb: (err, result) => {
-        assert.equal(err, null)
-        assert.equal(result, null)
-        done()
-      },
-    })
-
-    const buf = Buffer.alloc(232, 0)
-    buf.writeUInt32LE(0x50304602, 0)
-    buf.writeUInt32LE(0x20, 4)
-    client.decode_response(buf)
+  it('rejects on bad query status (0x00)', async () => {
+    const answer = pending(client)
+    client.decode_response(statusResponse(0x00))
+    await assert.rejects(answer, /bad query/)
   })
 
-  it('decodes OS name and flavor on OK status (0x10)', (t, done) => {
-    client.receive_queue.push({
-      ip: '1.2.3.4',
-      cb: (err, result) => {
-        assert.equal(err, null)
-        assert.strictEqual(result.os_name, 'Linux')
-        assert.strictEqual(result.os_flavor, '3.x')
-        assert.strictEqual(result.query, '1.2.3.4')
-        done()
-      },
-    })
-
-    client.decode_response(makeOkBuffer({ os_name: 'Linux', os_flavor: '3.x' }))
+  it('resolves null on no-match status (0x20)', async () => {
+    const answer = pending(client)
+    client.decode_response(statusResponse(0x20))
+    assert.equal(await answer, null)
   })
 
-  it('surfaces an unknown status code to the caller', (t, done) => {
-    client.receive_queue.push({
-      ip: '1.2.3.4',
-      cb: (err) => {
-        assert.ok(/unknown status/.test(err.message))
-        done()
-      },
-    })
-
-    const buf = Buffer.alloc(232, 0)
-    buf.writeUInt32LE(0x50304602, 0)
-    buf.writeUInt32LE(0xff, 4)
-    client.decode_response(buf)
+  it('decodes OS name and flavor on OK status (0x10)', async () => {
+    const answer = pending(client)
+    client.decode_response(okResponse('Linux', '3.x'))
+    const result = await answer
+    assert.equal(result.os_name, 'Linux')
+    assert.equal(result.os_flavor, '3.x')
+    assert.equal(result.query, '1.2.3.4')
   })
 
-  it('reassembles a response split across two TCP chunks', (t, done) => {
-    client.receive_queue.push({
-      ip: '1.2.3.4',
-      cb: (err, p0f) => {
-        assert.equal(err, null)
-        assert.equal(p0f.os_name, 'Linux')
-        done()
-      },
-    })
-    const frame = makeOkBuffer({ os_name: 'Linux', os_flavor: '3.x' })
-    // simulate the kernel handing us the frame in two pieces
-    client.sock.emit('data', frame.subarray(0, 100))
-    client.sock.emit('data', frame.subarray(100))
+  it('decodes a string that fills its whole field', async () => {
+    const answer = pending(client)
+    client.decode_response(okResponse('L'.repeat(32), 'x'))
+    const result = await answer
+    assert.equal(result.os_name, 'L'.repeat(32))
+    assert.equal(result.os_flavor, 'x')
   })
 
-  it('surfaces a bad frame to the queued caller via the data handler', (t, done) => {
-    client.receive_queue.push({
-      ip: '1.2.3.4',
-      cb: (err) => {
-        assert.ok(err)
-        done()
-      },
-    })
-    const bad = Buffer.alloc(232, 0xff) // bad response magic
-    client.sock.emit('data', bad)
+  it('surfaces an unknown status code to the caller', async () => {
+    const answer = pending(client)
+    client.decode_response(statusResponse(0xff))
+    await assert.rejects(answer, /unknown status/)
+  })
+
+  it('reassembles a response split across two TCP chunks', async () => {
+    sock.emit('connect')
+    const answer = pending(client)
+    const frame = okResponse('Linux', '3.x')
+    sock.emit('data', frame.subarray(0, 100))
+    sock.emit('data', frame.subarray(100))
+    assert.equal((await answer).os_name, 'Linux')
+  })
+
+  it('surfaces a bad frame to the queued caller via the data handler', async () => {
+    sock.emit('connect')
+    const answer = pending(client)
+    sock.emit('data', Buffer.alloc(232, 0xff))
+    await assert.rejects(answer, /bad response magic/)
   })
 
   it('drops an unexpected frame with no pending caller', () => {
-    // empty receive_queue -> decode_response throws -> data handler swallows it
     assert.equal(client.receive_queue.length, 0)
-    const frame = makeOkBuffer({ os_name: 'Linux', os_flavor: '3.x' })
-    assert.doesNotThrow(() => client.sock.emit('data', frame))
+    assert.doesNotThrow(() => sock.emit('data', okResponse()))
   })
 })
 
 describe('P0FClient.query', () => {
-  let client
+  let client, sock
 
   beforeEach(() => {
-    stubNetConnection()
+    const socks = stubNetConnection()
     client = new P0FClient('/tmp/fake.sock')
+    ;[sock] = socks
     client.connected = true
     client.ready = true
   })
 
-  it('calls cb with error when socket has error', (t, done) => {
+  it('rejects when the socket has an error', async () => {
     const socketErr = new Error('broken pipe')
     client.socket_has_error = socketErr
 
-    client.query('1.2.3.4', (err) => {
-      assert.strictEqual(err, socketErr)
-      done()
-    })
+    await assert.rejects(client.query('1.2.3.4'), socketErr)
   })
 
-  it('queues the request when not yet connected (C2)', () => {
+  it('rejects an invalid IP', async () => {
+    await assert.rejects(client.query('not-an-ip'))
+  })
+
+  it('queues the request when not yet connected', () => {
     client.connected = false
     client.ready = false
 
-    client.query('1.2.3.4', sinon.stub())
+    client.query('1.2.3.4')
 
-    assert.strictEqual(client.send_queue.length, 1)
-    assert.strictEqual(client.send_queue[0].ip, '1.2.3.4')
-    assert.strictEqual(client.receive_queue.length, 0)
+    assert.equal(client.send_queue.length, 1)
+    assert.equal(client.send_queue[0].ip, '1.2.3.4')
+    assert.equal(client.receive_queue.length, 0)
   })
 
   it('queues request to send_queue when socket not ready', () => {
     client.ready = false
 
-    client.query('1.2.3.4', sinon.stub())
+    client.query('1.2.3.4')
 
-    assert.strictEqual(client.send_queue.length, 1)
-    assert.strictEqual(client.send_queue[0].ip, '1.2.3.4')
+    assert.equal(client.send_queue.length, 1)
+    assert.equal(client.send_queue[0].ip, '1.2.3.4')
   })
 
   it('pushes to receive_queue and writes socket when ready', () => {
-    client.query('1.2.3.4', sinon.stub())
+    client.query('1.2.3.4')
 
-    assert.strictEqual(client.receive_queue.length, 1)
-    assert.strictEqual(client.receive_queue[0].ip, '1.2.3.4')
+    assert.equal(client.receive_queue.length, 1)
+    assert.equal(client.receive_queue[0].ip, '1.2.3.4')
+    assert.ok(sock.write.calledOnce)
+  })
+
+  it('encodes an IPv6 query', () => {
+    client.query('2001:db8::1')
+
+    const buf = sock.write.firstCall.args[0]
+    assert.equal(buf.readUInt8(4), 0x6)
+    assert.equal(buf.subarray(5).toString('hex'), '20010db8000000000000000000000001')
   })
 })
 
 describe('P0FClient lifecycle', () => {
-  let sock
-  let client
+  let socks, sock, client
 
   beforeEach(() => {
-    sock = stubNetConnection()
+    socks = stubNetConnection()
     client = new P0FClient('/tmp/fake.sock')
+    ;[sock] = socks
   })
 
   afterEach(() => client.shutdown())
 
   it("'connect' marks ready and drains the send queue", () => {
-    // connected but not yet ready -> request lands in send_queue
-    client.connected = true
-    client.ready = false
-    client.query('8.8.8.8', sinon.stub())
+    client.query('8.8.8.8')
     assert.equal(client.send_queue.length, 1)
 
     sock.emit('connect')
 
     assert.equal(client.connected, true)
     assert.equal(client.ready, true)
-    assert.equal(client.send_queue.length, 0) // flushed
+    assert.equal(client.send_queue.length, 0)
     assert.equal(client.receive_queue.length, 1)
   })
 
-  it("'data' decodes a response and invokes the queued cb", (t, done) => {
+  it("'data' decodes a response and resolves the query", async () => {
     sock.emit('connect')
-    client.query('8.8.8.8', (err, res) => {
-      assert.ifError(err)
-      assert.equal(res.os_name, 'Linux')
-      assert.equal(res.total_conn, 42)
-      done()
-    })
+    const answer = client.query('8.8.8.8')
     sock.emit('data', okResponse('Linux'))
+    const res = await answer
+    assert.equal(res.os_name, 'Linux')
+    assert.equal(res.total_conn, 42)
   })
 
-  it("'data' splits multiple 232-byte records", () => {
+  it("'data' splits multiple 232-byte records", async () => {
     sock.emit('connect')
-    const cbs = [sinon.stub(), sinon.stub()]
-    client.query('1.1.1.1', cbs[0])
-    client.query('2.2.2.2', cbs[1])
+    const answers = [client.query('1.1.1.1'), client.query('2.2.2.2')]
     sock.emit('data', Buffer.concat([okResponse('A'), okResponse('B')]))
-    assert.ok(cbs[0].calledOnce)
-    assert.ok(cbs[1].calledOnce)
+    const [a, b] = await Promise.all(answers)
+    assert.equal(a.os_name, 'A')
+    assert.equal(b.os_name, 'B')
   })
 
   it("'drain' re-readies and processes the queue", () => {
@@ -451,73 +437,102 @@ describe('P0FClient lifecycle', () => {
     assert.equal(client.ready, true)
   })
 
-  it("'error' fails queued requests and schedules a reconnect", (t, done) => {
+  it("'error' fails queued requests and schedules a reconnect", async () => {
     sock.emit('connect')
-    client.receive_queue.push({
-      ip: '9.9.9.9',
-      cb: (err) => {
-        assert.ok(err)
-        assert.match(err.message, /socket: \/tmp\/fake\.sock/)
-        assert.ok(client.restart_interval) // reconnect scheduled
-        done()
-      },
-    })
+    const answer = client.query('9.9.9.9')
     sock.emit('error', new Error('ECONNRESET'))
     assert.equal(client.connected, false)
+    await assert.rejects(answer, /socket: \/tmp\/fake\.sock/)
+    assert.ok(client.restart_interval)
   })
 
   it("'error' clears partial recv_buffer", () => {
     sock.emit('connect')
-    client.recv_buffer = Buffer.from([1, 2, 3]) // partial frame in flight
+    client.recv_buffer = Buffer.from([1, 2, 3])
     sock.emit('error', new Error('ECONNRESET'))
     assert.equal(client.recv_buffer.length, 0)
+  })
+
+  it("a clean 'close' fails pending queries and schedules a reconnect", async () => {
+    sock.emit('connect')
+    const answer = client.query('9.9.9.9')
+    sock.emit('close')
+    await assert.rejects(answer, /socket closed/)
+    assert.ok(client.restart_interval)
   })
 
   it('queues queries while reconnecting after an error', () => {
     sock.emit('connect')
     sock.emit('error', new Error('ECONNRESET'))
-    assert.ok(client.socket_has_error) // failed, awaiting reconnect
+    assert.ok(client.socket_has_error)
 
-    client.connect('/tmp/fake.sock') // reconnect attempt clears the error
+    client.connect()
     assert.equal(client.socket_has_error, false)
 
-    client.query('8.8.8.8', sinon.stub())
-    assert.equal(client.send_queue.length, 1) // queued, not failed fast
+    client.query('8.8.8.8')
+    assert.equal(client.send_queue.length, 1)
     assert.equal(client.receive_queue.length, 0)
+  })
+
+  it('destroys a pending attempt and ignores its events on reconnect', () => {
+    client.connect()
+    const [stale, current] = socks
+    assert.ok(stale.destroy.called)
+
+    stale.emit('error', new Error('ETIMEDOUT'))
+    stale.emit('connect')
+    assert.equal(client.socket_has_error, false)
+    assert.equal(client.connected, false)
+
+    current.emit('connect')
+    assert.equal(client.connected, true)
   })
 
   it('reschedules reconnect after a successful reconnect', () => {
     sock.emit('connect')
     sock.emit('error', new Error('ECONNRESET'))
-    assert.ok(client.restart_interval) // first reconnect scheduled
+    assert.ok(client.restart_interval)
 
-    sock.emit('connect') // reconnect succeeds, interval cleared
+    client.connect()
+    socks.at(-1).emit('connect')
     assert.equal(client.restart_interval, false)
 
-    sock.emit('error', new Error('ECONNRESET again'))
-    assert.ok(client.restart_interval) // a fresh reconnect is scheduled
+    socks.at(-1).emit('error', new Error('ECONNRESET again'))
+    assert.ok(client.restart_interval)
   })
 
-  it("'timeout' destroys the socket with an error", () => {
+  it("'timeout' destroys a socket with a query waiting", () => {
     sock.emit('connect')
+    client.query('8.8.8.8')
     sock.emit('timeout')
     assert.ok(sock.destroy.calledOnce)
     assert.ok(sock.destroy.firstCall.args[0] instanceof Error)
     assert.match(sock.destroy.firstCall.args[0].message, /timeout/)
   })
 
-  it('process_send_queue fails queued items when socket has error', () => {
-    const cb = sinon.stub()
+  it("'timeout' destroys a socket that never connected", () => {
+    sock.emit('timeout')
+    assert.ok(sock.destroy.calledOnce)
+  })
+
+  it("'timeout' leaves an idle connection open", () => {
+    sock.emit('connect')
+    sock.emit('timeout')
+    assert.ok(sock.destroy.notCalled)
+    assert.equal(client.connected, true)
+  })
+
+  it('process_send_queue fails queued items when socket has error', async () => {
     client.socket_has_error = new Error('dead')
-    client.send_queue.push({ ip: '5.5.5.5', cb, buf: Buffer.alloc(21) })
+    const answer = new Promise((resolve, reject) =>
+      client.send_queue.push({ ip: '5.5.5.5', resolve, reject, buf: Buffer.alloc(21) }),
+    )
     client.process_send_queue()
-    assert.ok(cb.calledOnceWith(client.socket_has_error))
+    await assert.rejects(answer, /dead/)
   })
 })
 
 describe('start_p0f_client', () => {
-  afterEach(() => sinon.restore())
-
   it('creates a P0FClient when socket_path is configured', () => {
     stubNetConnection()
     plugin.cfg.main.socket_path = '/tmp/p0f.sock'
@@ -535,7 +550,7 @@ describe('start_p0f_client', () => {
     const server = { notes: {}, logerror: sinon.stub(), cluster: { isPrimary: true } }
     const nextSpy = sinon.spy()
     plugin.start_p0f_client(nextSpy, server)
-    assert.strictEqual(server.notes.p0f_client, undefined)
+    assert.equal(server.notes.p0f_client, undefined)
     assert.ok(nextSpy.calledOnce)
   })
 
@@ -548,6 +563,46 @@ describe('start_p0f_client', () => {
     assert.ok(server.notes.p0f_client instanceof P0FClient)
     assert.ok(nextSpy.calledOnce)
     server.notes.p0f_client.shutdown()
+  })
+
+  it('logs and continues without socket_path', () => {
+    plugin.cfg.main.socket_path = undefined
+    const server = { notes: {}, logerror: sinon.stub() }
+    const nextSpy = sinon.spy()
+    plugin.start_p0f_client(nextSpy, server)
+    assert.ok(server.logerror.calledOnce)
+    assert.ok(nextSpy.calledOnce)
+  })
+})
+
+describe('restart_p0f_client', () => {
+  afterEach(() => {
+    server.notes.p0f_client?.shutdown()
+    delete server.notes.p0f_client
+  })
+
+  it('reconnects to a changed socket_path', () => {
+    stubNetConnection()
+    const old = new P0FClient('/tmp/old.sock')
+    server.notes.p0f_client = old
+    plugin.cfg.main.socket_path = '/tmp/new.sock'
+
+    plugin.restart_p0f_client('/tmp/old.sock')
+
+    assert.equal(old.shut_down, true)
+    assert.equal(server.notes.p0f_client.path, '/tmp/new.sock')
+  })
+
+  it('keeps the client when socket_path is unchanged', () => {
+    stubNetConnection()
+    const client = new P0FClient('/tmp/same.sock')
+    server.notes.p0f_client = client
+    plugin.cfg.main.socket_path = '/tmp/same.sock'
+
+    plugin.restart_p0f_client('/tmp/same.sock')
+
+    assert.equal(server.notes.p0f_client, client)
+    assert.equal(client.shut_down, false)
   })
 })
 
@@ -581,14 +636,25 @@ describe('shutdown', { skip: process.platform === 'win32' && 'needs a Unix socke
 
   it('fails pending queries and closes the client for good', { timeout: 2000 }, async () => {
     const { client, peer } = await connectedClient()
-    const answer = new Promise((resolve) => client.query('8.8.8.8', resolve))
+    const answer = client.query('8.8.8.8')
     const closed = once(peer, 'close')
 
     client.shutdown()
 
-    assert.match((await answer).message, /shut down/)
+    await assert.rejects(answer, /shut down/)
     await closed
     assert.equal(client.restart_interval, false)
+  })
+
+  it('fails pending queries when p0f closes the socket', { timeout: 2000 }, async () => {
+    const { client, peer } = await connectedClient()
+    const answer = client.query('8.8.8.8')
+    await once(peer, 'data')
+
+    peer.end()
+
+    await assert.rejects(answer, /socket closed|EPIPE|ended/)
+    client.shutdown()
   })
 
   it('shuts down the server p0f client', { timeout: 2000 }, async () => {
