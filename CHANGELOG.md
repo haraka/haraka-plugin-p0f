@@ -4,6 +4,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Unreleased
 
+### [2.0.0] - 2026-12-06
+
+- change: convert to ESM, require Node 24+
+- change: exports map; no deep imports
+- change: P0FClient.query() returns a promise
+- feat: .d.ts generated from JSDoc
+- fix: keep an idle p0f connection open
+- fix: a clean close fails pending queries
+- fix: reconnect after a framing desync
+- fix: ignore a superseded socket's events
+- fix: reload reconnects to a new socket_path
+- fix: strip a forged header from private IPs
+- fix: skip the header when the txn is gone
+- fix(header): shared_ip=N when p0f saw no NAT
+- fix(header): omit a blank flavor, -1 distance
+
 ### [1.0.16] - 2026-10-30
 
 - close the p0f client on shutdown (#41)
@@ -108,3 +124,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 [1.0.14]: https://github.com/haraka/haraka-plugin-p0f/releases/tag/v1.0.14
 [1.0.15]: https://github.com/haraka/haraka-plugin-p0f/releases/tag/v1.0.15
 [1.0.16]: https://github.com/haraka/haraka-plugin-p0f/releases/tag/v1.0.16
+[2.0.0]: https://github.com/haraka/haraka-plugin-p0f/releases/tag/v2.0.0
