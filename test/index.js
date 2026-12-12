@@ -330,6 +330,40 @@ describe('P0FClient.decode_response', () => {
   })
 })
 
+describe('P0FClient on a big-endian host', () => {
+  let client, sock
+
+  beforeEach(() => {
+    const socks = stubNetConnection()
+    client = new P0FClient('/tmp/fake.sock')
+    ;[sock] = socks
+    client.little_endian = false
+    sock.emit('connect')
+  })
+
+  afterEach(() => client.shutdown())
+
+  it('sends the query magic in host byte order', () => {
+    client.query('1.2.3.4').catch(() => {})
+    const buf = sock.write.firstCall.args[0]
+    assert.equal(buf.readUInt32BE(0), 0x50304601)
+    assert.deepEqual([...buf.subarray(4, 9)], [4, 1, 2, 3, 4])
+  })
+
+  it('reads the response in host byte order', async () => {
+    const answer = client.query('1.2.3.4')
+    const b = Buffer.alloc(232)
+    b.writeUInt32BE(0x50304602, 0)
+    b.writeUInt32BE(0x10, 4)
+    b.writeUInt32BE(42, 16)
+    b.writeInt16BE(-1, 36)
+    b.write('Linux', 40)
+    sock.emit('data', b)
+    const res = await answer
+    assert.deepEqual([res.os_name, res.total_conn, res.distance], ['Linux', 42, -1])
+  })
+})
+
 describe('P0FClient.query', () => {
   let client, sock
 
@@ -501,25 +535,58 @@ describe('P0FClient lifecycle', () => {
     assert.ok(client.restart_interval)
   })
 
-  it("'timeout' destroys a socket with a query waiting", () => {
-    sock.emit('connect')
-    client.query('8.8.8.8')
-    sock.emit('timeout')
-    assert.ok(sock.destroy.calledOnce)
-    assert.ok(sock.destroy.firstCall.args[0] instanceof Error)
-    assert.match(sock.destroy.firstCall.args[0].message, /timeout/)
-  })
-
   it("'timeout' destroys a socket that never connected", () => {
     sock.emit('timeout')
     assert.ok(sock.destroy.calledOnce)
   })
 
-  it("'timeout' leaves an idle connection open", () => {
+  it("'connect' turns off the socket's idle timeout", () => {
     sock.emit('connect')
-    sock.emit('timeout')
-    assert.ok(sock.destroy.notCalled)
-    assert.equal(client.connected, true)
+    assert.deepEqual(sock.setTimeout.lastCall.args, [0])
+  })
+
+  describe('a stalled p0f', () => {
+    let clock
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+      sock.emit('connect')
+    })
+
+    afterEach(() => clock.restore())
+
+    it('fails the queries within 5s, though new ones keep arriving', async () => {
+      const first = client.query('8.8.8.8')
+      for (let i = 0; i < 4; i++) {
+        clock.tick(1000)
+        client.query('8.8.4.4').catch(() => {})
+      }
+      clock.tick(1000)
+      await assert.rejects(first, /no response in 5s/)
+      assert.ok(sock.destroy.calledOnce)
+      assert.equal(client.receive_queue.length, 0)
+    })
+
+    it('restarts the wait with each reply', async () => {
+      const first = client.query('8.8.8.8')
+      const second = client.query('8.8.4.4')
+      clock.tick(4000)
+      sock.emit('data', okResponse('Linux'))
+      assert.equal((await first).os_name, 'Linux')
+      clock.tick(4000)
+      sock.emit('data', okResponse('Windows'))
+      assert.equal((await second).os_name, 'Windows')
+      assert.ok(sock.destroy.notCalled)
+    })
+
+    it('leaves an idle connection open', async () => {
+      const answer = client.query('8.8.8.8')
+      sock.emit('data', okResponse('Linux'))
+      await answer
+      clock.tick(60 * 1000)
+      assert.ok(sock.destroy.notCalled)
+      assert.equal(client.connected, true)
+    })
   })
 
   it('process_send_queue fails queued items when socket has error', async () => {
@@ -541,6 +608,17 @@ describe('start_p0f_client', () => {
     plugin.start_p0f_client(nextSpy, server)
     assert.ok(server.notes.p0f_client instanceof P0FClient)
     assert.ok(nextSpy.calledOnce)
+    server.notes.p0f_client.shutdown()
+  })
+
+  it('replaces a client a reload started before init', () => {
+    stubNetConnection()
+    plugin.cfg.main.socket_path = '/tmp/p0f.sock'
+    const early = new P0FClient('/tmp/p0f.sock')
+    const server = { notes: { p0f_client: early }, logerror: sinon.stub() }
+    plugin.start_p0f_client(sinon.spy(), server)
+    assert.equal(early.shut_down, true)
+    assert.notEqual(server.notes.p0f_client, early)
     server.notes.p0f_client.shutdown()
   })
 
@@ -591,6 +669,27 @@ describe('restart_p0f_client', () => {
 
     assert.equal(old.shut_down, true)
     assert.equal(server.notes.p0f_client.path, '/tmp/new.sock')
+  })
+
+  it('starts a client when socket_path is set by a reload', () => {
+    stubNetConnection()
+    plugin.cfg.main.socket_path = '/tmp/new.sock'
+
+    plugin.restart_p0f_client(undefined)
+
+    assert.equal(server.notes.p0f_client.path, '/tmp/new.sock')
+  })
+
+  it('starts no client in the cluster primary', () => {
+    stubNetConnection()
+    server.cluster = { isPrimary: true }
+    plugin.cfg.main.socket_path = '/tmp/new.sock'
+    try {
+      plugin.restart_p0f_client(undefined)
+    } finally {
+      delete server.cluster
+    }
+    assert.equal(server.notes.p0f_client, undefined)
   })
 
   it('keeps the client when socket_path is unchanged', () => {
