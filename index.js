@@ -2,10 +2,15 @@
 // p0f v3 client - http://lcamtuf.coredump.cx/p0f3/
 
 import net from 'node:net'
+import os from 'node:os'
 
 import ipaddr from 'ipaddr.js'
 
+const QUERY_MAGIC = 0x50304601
 const RESPONSE_LEN = 232
+// p0f answers from memory, so a slower reply means it is stuck; stay well
+// inside Haraka's plugin timeout (30s by default) so the hook answers itself
+const RESPONSE_TIMEOUT = 5 * 1000
 
 /**
  * @typedef {object} P0FResult
@@ -33,10 +38,12 @@ function decode_string(data, start, end) {
   return data.toString('latin1', start, nul === -1 || nul > end ? end : nul)
 }
 
-function encode_query(ip) {
+// p0f v3 dwords are in the host's native byte order
+function encode_query(ip, little_endian) {
   const addr = ipaddr.parse(ip)
   const buf = Buffer.alloc(21)
-  buf.writeUInt32LE(0x50304601, 0) // query magic
+  if (little_endian) buf.writeUInt32LE(QUERY_MAGIC, 0)
+  else buf.writeUInt32BE(QUERY_MAGIC, 0)
   buf.writeUInt8(addr.kind() === 'ipv6' ? 0x6 : 0x4, 4)
   Buffer.from(addr.toByteArray()).copy(buf, 5)
   return buf
@@ -58,7 +65,10 @@ export class P0FClient {
     this.socket_has_error = false
     /** @type {NodeJS.Timeout | false} */
     this.restart_interval = false
+    /** @type {NodeJS.Timeout | false} */
+    this.response_timer = false
     this.shut_down = false
+    this.little_endian = os.endianness() === 'LE'
 
     this.connect()
   }
@@ -78,7 +88,8 @@ export class P0FClient {
 
     sock.on('connect', () => {
       if (sock !== this.sock) return
-      sock.setTimeout(30 * 1000)
+      // from here on, the response timer watches for a stalled p0f
+      sock.setTimeout(0)
       this.connected = true
       this.ready = true
       if (this.restart_interval) {
@@ -111,12 +122,9 @@ export class P0FClient {
       this.process_send_queue()
     })
 
-    // A stalled socket emits 'timeout' but stays open; fail it so queued
-    // queries don't hang the calling hook. An idle connection is healthy.
     sock.on('timeout', () => {
       if (sock !== this.sock) return
-      if (this.connected && this.receive_queue.length === 0) return
-      sock.destroy(new Error('socket timeout'))
+      sock.destroy(new Error('connect timeout'))
     })
 
     sock.on('error', (err) => {
@@ -134,6 +142,7 @@ export class P0FClient {
 
   /** @param {Error} err */
   fail(err) {
+    this.stop_response_timer()
     this.connected = false
     this.ready = false
     this.socket_has_error = err
@@ -154,6 +163,7 @@ export class P0FClient {
 
   shutdown() {
     this.shut_down = true
+    this.stop_response_timer()
     clearInterval(this.restart_interval || undefined)
     this.restart_interval = false
     // with an error, so that the error handler fails the queued queries
@@ -170,29 +180,33 @@ export class P0FClient {
       throw new Error('unexpected data received')
     }
     const item = this.receive_queue.shift()
+    if (this.receive_queue.length) this.response_timer?.refresh()
+    else this.stop_response_timer()
+
+    const u32 = (offset) => (this.little_endian ? data.readUInt32LE(offset) : data.readUInt32BE(offset))
 
     // Response magic dword (0x50304602), native endian. A bad one means the
     // 232-byte framing is out of step, and only a new connection realigns it.
-    if (data.readUInt32LE(0) !== 0x50304602) {
+    if (u32(0) !== 0x50304602) {
       return this.desync(item, new Error('bad response magic!'))
     }
 
     // Status dword: 0x00 for 'bad query', 0x10 for 'OK', and 0x20 for 'no match'
-    const st = data.readUInt32LE(4)
+    const st = u32(4)
     switch (st) {
       case 0x00:
         return item.reject(new Error('bad query'))
       case 0x10:
         return item.resolve({
           query: item.ip,
-          first_seen: data.readUInt32LE(8),
-          last_seen: data.readUInt32LE(12),
-          total_conn: data.readUInt32LE(16),
-          uptime_min: data.readUInt32LE(20),
-          up_mod_days: data.readUInt32LE(24),
-          last_nat: data.readUInt32LE(28),
-          last_chg: data.readUInt32LE(32),
-          distance: data.readInt16LE(36),
+          first_seen: u32(8),
+          last_seen: u32(12),
+          total_conn: u32(16),
+          uptime_min: u32(20),
+          up_mod_days: u32(24),
+          last_nat: u32(28),
+          last_chg: u32(32),
+          distance: this.little_endian ? data.readInt16LE(36) : data.readInt16BE(36),
           bad_sw: data.readUInt8(38),
           os_match_q: data.readUInt8(39),
           os_name: decode_string(data, 40, 72),
@@ -222,7 +236,7 @@ export class P0FClient {
     return new Promise((resolve, reject) => {
       if (this.socket_has_error) return reject(this.socket_has_error)
 
-      const item = { ip, resolve, reject, buf: encode_query(ip) }
+      const item = { ip, resolve, reject, buf: encode_query(ip, this.little_endian) }
       if (!this.connected || !this.ready) {
         this.send_queue.push(item)
         return
@@ -244,7 +258,17 @@ export class P0FClient {
 
   write(item) {
     this.receive_queue.push(item)
+    if (!this.response_timer) {
+      this.response_timer = setTimeout(() => {
+        this.fail(new Error(`no response in ${RESPONSE_TIMEOUT / 1000}s (socket: ${this.path})`))
+      }, RESPONSE_TIMEOUT).unref()
+    }
     if (!this.sock.write(item.buf)) this.ready = false
+  }
+
+  stop_response_timer() {
+    clearTimeout(this.response_timer || undefined)
+    this.response_timer = false
   }
 }
 
@@ -268,11 +292,12 @@ export function load_p0f_ini() {
 
 /** @param {string | undefined} old_path the socket_path before a reload */
 export function restart_p0f_client(old_path) {
-  const client = server.notes.p0f_client
   const socket_path = this.cfg.main.socket_path
-  if (!client || socket_path === old_path) return
+  if (socket_path === old_path) return
+  // as in start_p0f_client: the cluster primary never handles connections
+  if (server.cluster?.isPrimary) return
 
-  client.shutdown()
+  server.notes.p0f_client?.shutdown()
   delete server.notes.p0f_client
   if (socket_path) server.notes.p0f_client = new P0FClient(socket_path)
 }
@@ -285,6 +310,8 @@ export function start_p0f_client(next, server) {
     server.logerror('main.socket_path not defined in p0f.ini!')
     return next()
   }
+  // a config reload before init may already have started one
+  server.notes.p0f_client?.shutdown()
   server.notes.p0f_client = new P0FClient(this.cfg.main.socket_path)
   next()
 }

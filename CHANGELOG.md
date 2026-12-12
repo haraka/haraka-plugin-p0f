@@ -4,6 +4,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Unreleased
 
+### [2.0.1] - 2026-12-12
+
+- fix: fail a query p0f doesn't answer in 5s
+- fix: a reload can set the first socket_path
+- fix: p0f's byte order is the host's
+- dep(dev): @haraka/test-fixtures 3
+
 ### [2.0.0] - 2026-12-06
 
 - change: convert to ESM, require Node 24+
@@ -125,3 +132,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 [1.0.15]: https://github.com/haraka/haraka-plugin-p0f/releases/tag/v1.0.15
 [1.0.16]: https://github.com/haraka/haraka-plugin-p0f/releases/tag/v1.0.16
 [2.0.0]: https://github.com/haraka/haraka-plugin-p0f/releases/tag/v2.0.0
+[2.0.1]: https://github.com/haraka/haraka-plugin-p0f/releases/tag/v2.0.1
